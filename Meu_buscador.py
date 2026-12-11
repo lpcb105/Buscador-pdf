@@ -1,45 +1,144 @@
+import html
 import io
 import re
+import fitz  # PyMuPDF
 import streamlit as st
-from pypdf import PdfReader, PdfWriter
 
 st.set_page_config(page_title="Buscador de PDFs", page_icon="🔎", layout="centered")
 
 st.title("🔎 Buscador de Processos e Textos em PDFs")
 st.write("Funciona no **PC, Android e iOS** diretamente pelo navegador.")
 
+
+def limpar_marca_dagua(texto_bruto):
+    linhas = texto_bruto.splitlines()
+    linhas_limpas = []
+    for linha in linhas:
+        linha_strip = linha.strip()
+        if re.fullmatch(r"\d{11}", linha_strip):
+            continue
+        if not linhas_limpas or linha_strip != linhas_limpas[-1]:
+            linhas_limpas.append(linha_strip)
+    return "\n".join(linhas_limpas).strip()
+
+
+def gerar_variacoes_termo(termo_individual):
+    """Gera variações com e sem pontos para números (ex: 57.387 <-> 57387)."""
+    termo_limpo = termo_individual.strip()
+    variacoes = {termo_limpo}
+
+    # Se contiver apenas dígitos e pontos (ex: 57.387 ou 00.000)
+    if re.fullmatch(r"[\d.]+", termo_limpo) and any(c.isdigit() for c in termo_limpo):
+        apenas_digitos = termo_limpo.replace(".", "")
+        variacoes.add(apenas_digitos)
+
+        # Formata com ponto de milhar da direita para a esquerda (ex: 57387 -> 57.387)
+        if len(apenas_digitos) > 3:
+            partes = []
+            s = apenas_digitos
+            while len(s) > 3:
+                partes.append(s[-3:])
+                s = s[:-3]
+            partes.append(s)
+            com_pontos = ".".join(reversed(partes))
+            variacoes.add(com_pontos)
+
+    return list(variacoes)
+
+
+def destacar_texto_html(texto, lista_variacoes):
+    """Aplica marca-texto amarelo na pré-visualização na tela."""
+    texto_seguro = html.escape(texto)
+    # Ordena do maior para o menor para evitar sobreposição de marcação
+    variacoes_ordenadas = sorted(lista_variacoes, key=len, reverse=True)
+    padrao = "|".join(re.escape(html.escape(v)) for v in variacoes_ordenadas if v)
+    if not padrao:
+        return texto_seguro
+
+    texto_destacado = re.sub(
+        f"({padrao})",
+        r'<mark style="background-color: #fff176; color: #000000; padding: 1px 3px; border-radius: 3px; font-weight: bold;">\1</mark>',
+        texto_seguro,
+        flags=re.IGNORECASE,
+    )
+    return texto_destacado
+
+
 arquivos_enviados = st.file_uploader(
     "1. Selecione um ou mais arquivos PDF:",
     type=["pdf"],
-    accept_multiple_files=True
+    accept_multiple_files=True,
 )
 
-termo = st.text_input("2. O que deseja procurar? (Ex: número do processo ou palavra-chave)")
+entrada_termos = st.text_input(
+    "2. O que deseja procurar? (Para buscar vários termos, separe por vírgula)",
+    placeholder="Ex: 57.387, MARIA JOSÉ, SEI-350008",
+)
 
 if st.button("🔍 Buscar", type="primary", use_container_width=True):
     if not arquivos_enviados:
         st.warning("Selecione pelo menos um arquivo PDF primeiro!")
-    elif not termo.strip():
-        st.warning("Digite o texto ou número que deseja buscar!")
+    elif not entrada_termos.strip():
+        st.warning("Digite pelo menos um texto ou número que deseja buscar!")
     else:
-        escritor = PdfWriter()
+        # Separa múltiplos termos por vírgula ou ponto e vírgula
+        termos_brutos = [
+            t.strip() for t in re.split(r"[,;]", entrada_termos) if t.strip()
+        ]
+
+        # Expande cada termo com suas variações (com/sem ponto)
+        todas_variacoes = []
+        for t in termos_brutos:
+            todas_variacoes.extend(gerar_variacoes_termo(t))
+        todas_variacoes = list(dict.fromkeys(todas_variacoes))  # Remove duplicados
+
+        doc_saida = fitz.open()
         paginas_encontradas = 0
         resultados_texto = []
 
-        with st.spinner("Analisando arquivos PDF..."):
+        with st.spinner("Analisando arquivos PDF e aplicando marca-texto..."):
             for arquivo in arquivos_enviados:
                 try:
-                    leitor = PdfReader(arquivo)
-                    for num_pagina, pagina in enumerate(leitor.pages, start=1):
-                        texto = pagina.extract_text() or ""
-                        if termo.strip().lower() in texto.lower():
+                    bytes_arquivo = arquivo.read()
+                    doc_origem = fitz.open(stream=bytes_arquivo, filetype="pdf")
+
+                    for num_pagina in range(len(doc_origem)):
+                        pagina = doc_origem[num_pagina]
+                        texto_pagina = pagina.get_text("text") or ""
+
+                        # Procura as coordenadas exatas de cada variação na página
+                        areas_destaque = []
+                        for variacao in todas_variacoes:
+                            ocorrencias = pagina.search_for(variacao)
+                            if ocorrencias:
+                                areas_destaque.extend(ocorrencias)
+
+                        if areas_destaque:
                             paginas_encontradas += 1
-                            escritor.add_page(pagina)
-                            resultados_texto.append({
-                                "arquivo": arquivo.name,
-                                "pagina": num_pagina,
-                                "conteudo": texto.strip()
-                            })
+
+                            # Desenha marca-texto amarelo real na página do PDF
+                            for rect in areas_destaque:
+                                annot = pagina.add_highlight_annot(rect)
+                                annot.set_colors(stroke=(1, 1, 0))  # Amarelo
+                                annot.update()
+
+                            # Insere a página já grifada no PDF final
+                            doc_saida.insert_pdf(
+                                doc_origem, from_page=num_pagina, to_page=num_pagina
+                            )
+
+                            texto_limpo = limpar_marca_dagua(texto_pagina)
+                            texto_html = destacar_texto_html(texto_limpo, todas_variacoes)
+
+                            resultados_texto.append(
+                                {
+                                    "arquivo": arquivo.name,
+                                    "pagina": num_pagina + 1,
+                                    "html": texto_html,
+                                }
+                            )
+
+                    doc_origem.close()
                 except Exception as erro:
                     st.error(f"Erro ao ler '{arquivo.name}': {erro}")
 
@@ -49,21 +148,26 @@ if st.button("🔍 Buscar", type="primary", use_container_width=True):
             st.success(f"🎉 CONCLUÍDO! {paginas_encontradas} página(s) encontrada(s).")
 
             buffer_pdf = io.BytesIO()
-            escritor.write(buffer_pdf)
+            doc_saida.save(buffer_pdf)
+            doc_saida.close()
             buffer_pdf.seek(0)
 
-            termo_limpo = re.sub(r'[\\/*?:"<>|]', "_", termo.strip())
+            nome_base = "_".join(termos_brutos[:3])
+            termo_limpo = re.sub(r'[\\/*?:"<>|]', "_", nome_base)
             st.download_button(
-                label="📥 Baixar PDF com os Resultados",
+                label="📥 Baixar PDF com Marca-Texto",
                 data=buffer_pdf,
                 file_name=f"Resultados_{termo_limpo}.pdf",
                 mime="application/pdf",
                 type="primary",
-                use_container_width=True
+                use_container_width=True,
             )
 
             st.divider()
             st.subheader("3. Detalhes encontrados:")
             for item in resultados_texto:
                 with st.expander(f"✅ {item['arquivo']} — Página {item['pagina']}"):
-                    st.text(item["conteudo"])
+                    st.markdown(
+                        f'<div style="white-space: pre-wrap; font-family: monospace; font-size: 0.9em; line-height: 1.5;">{item["html"]}</div>',
+                        unsafe_allow_html=True,
+                    )
