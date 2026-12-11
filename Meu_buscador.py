@@ -1,6 +1,7 @@
 import html
 import io
 import re
+import zipfile
 import fitz  # PyMuPDF
 import streamlit as st
 
@@ -23,16 +24,13 @@ def limpar_marca_dagua(texto_bruto):
 
 
 def gerar_variacoes_termo(termo_individual):
-    """Gera variações com e sem pontos para números (ex: 57.387 <-> 57387)."""
     termo_limpo = termo_individual.strip()
     variacoes = {termo_limpo}
 
-    # Se contiver apenas dígitos e pontos (ex: 57.387 ou 00.000)
     if re.fullmatch(r"[\d.]+", termo_limpo) and any(c.isdigit() for c in termo_limpo):
         apenas_digitos = termo_limpo.replace(".", "")
         variacoes.add(apenas_digitos)
 
-        # Formata com ponto de milhar da direita para a esquerda (ex: 57387 -> 57.387)
         if len(apenas_digitos) > 3:
             partes = []
             s = apenas_digitos
@@ -47,9 +45,7 @@ def gerar_variacoes_termo(termo_individual):
 
 
 def destacar_texto_html(texto, lista_variacoes):
-    """Aplica marca-texto amarelo na pré-visualização na tela."""
     texto_seguro = html.escape(texto)
-    # Ordena do maior para o menor para evitar sobreposição de marcação
     variacoes_ordenadas = sorted(lista_variacoes, key=len, reverse=True)
     padrao = "|".join(re.escape(html.escape(v)) for v in variacoes_ordenadas if v)
     if not padrao:
@@ -64,49 +60,67 @@ def destacar_texto_html(texto, lista_variacoes):
     return texto_destacado
 
 
+def extrair_pdfs_enviados(lista_uploads):
+    """Lê PDFs avulsos e também extrai PDFs de dentro de pastas compactadas (.zip)."""
+    pdfs_prontos = []
+    for item in lista_uploads:
+        nome_lower = item.name.lower()
+        if nome_lower.endswith(".pdf"):
+            pdfs_prontos.append((item.name, item.read()))
+        elif nome_lower.endswith(".zip"):
+            try:
+                with zipfile.ZipFile(io.BytesIO(item.read())) as zf:
+                    for nome_interno in zf.namelist():
+                        if nome_interno.lower().endswith(".pdf") and not nome_interno.startswith("__MACOSX"):
+                            nome_limpo = nome_interno.split("/")[-1]
+                            if nome_limpo:
+                                pdfs_prontos.append((nome_limpo, zf.read(nome_interno)))
+            except Exception as erro:
+                st.error(f"Erro ao abrir o arquivo ZIP '{item.name}': {erro}")
+    return pdfs_prontos
+
+
 arquivos_enviados = st.file_uploader(
-    "1. Selecione um ou mais arquivos PDF:",
-    type=["pdf"],
+    "1. Selecione um ou mais arquivos PDF (ou uma pasta compactada em .ZIP):",
+    type=["pdf", "zip"],
     accept_multiple_files=True,
 )
 
 entrada_termos = st.text_input(
     "2. O que deseja procurar? (Para buscar vários termos, separe por vírgula)",
-    placeholder="Ex: 57.387, MARIA JOSÉ, SEI-350008",
+    placeholder="Digite sua busca",
 )
 
 if st.button("🔍 Buscar", type="primary", use_container_width=True):
     if not arquivos_enviados:
-        st.warning("Selecione pelo menos um arquivo PDF primeiro!")
+        st.warning("Selecione pelo menos um arquivo PDF ou ZIP primeiro!")
     elif not entrada_termos.strip():
         st.warning("Digite pelo menos um texto ou número que deseja buscar!")
     else:
-        # Separa múltiplos termos por vírgula ou ponto e vírgula
         termos_brutos = [
             t.strip() for t in re.split(r"[,;]", entrada_termos) if t.strip()
         ]
 
-        # Expande cada termo com suas variações (com/sem ponto)
         todas_variacoes = []
         for t in termos_brutos:
             todas_variacoes.extend(gerar_variacoes_termo(t))
-        todas_variacoes = list(dict.fromkeys(todas_variacoes))  # Remove duplicados
+        todas_variacoes = list(dict.fromkeys(todas_variacoes))
 
         doc_saida = fitz.open()
         paginas_encontradas = 0
         resultados_texto = []
 
-        with st.spinner("Analisando arquivos PDF e aplicando marca-texto..."):
-            for arquivo in arquivos_enviados:
+        with st.spinner("Analisando arquivos e aplicando marca-texto..."):
+            lista_pdfs = extrair_pdfs_enviados(arquivos_enviados)
+
+            for nome_arquivo, bytes_arquivo in lista_pdfs:
                 try:
-                    bytes_arquivo = arquivo.read()
                     doc_origem = fitz.open(stream=bytes_arquivo, filetype="pdf")
 
                     for num_pagina in range(len(doc_origem)):
                         pagina = doc_origem[num_pagina]
                         texto_pagina = pagina.get_text("text") or ""
 
-                        # Procura as coordenadas exatas de cada variação na página
                         areas_destaque = []
                         for variacao in todas_variacoes:
                             ocorrencias = pagina.search_for(variacao)
@@ -116,13 +130,11 @@ if st.button("🔍 Buscar", type="primary", use_container_width=True):
                         if areas_destaque:
                             paginas_encontradas += 1
 
-                            # Desenha marca-texto amarelo real na página do PDF
                             for rect in areas_destaque:
                                 annot = pagina.add_highlight_annot(rect)
-                                annot.set_colors(stroke=(1, 1, 0))  # Amarelo
+                                annot.set_colors(stroke=(1, 1, 0))
                                 annot.update()
 
-                            # Insere a página já grifada no PDF final
                             doc_saida.insert_pdf(
                                 doc_origem, from_page=num_pagina, to_page=num_pagina
                             )
@@ -132,7 +144,7 @@ if st.button("🔍 Buscar", type="primary", use_container_width=True):
 
                             resultados_texto.append(
                                 {
-                                    "arquivo": arquivo.name,
+                                    "arquivo": nome_arquivo,
                                     "pagina": num_pagina + 1,
                                     "html": texto_html,
                                 }
@@ -140,7 +152,7 @@ if st.button("🔍 Buscar", type="primary", use_container_width=True):
 
                     doc_origem.close()
                 except Exception as erro:
-                    st.error(f"Erro ao ler '{arquivo.name}': {erro}")
+                    st.error(f"Erro ao ler '{nome_arquivo}': {erro}")
 
         if paginas_encontradas == 0:
             st.error("❌ Nenhuma ocorrência encontrada nos arquivos selecionados.")
@@ -171,3 +183,4 @@ if st.button("🔍 Buscar", type="primary", use_container_width=True):
                         f'<div style="white-space: pre-wrap; font-family: monospace; font-size: 0.9em; line-height: 1.5;">{item["html"]}</div>',
                         unsafe_allow_html=True,
                     )
+
