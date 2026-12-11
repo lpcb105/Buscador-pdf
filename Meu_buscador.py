@@ -1,8 +1,9 @@
+import gc
 import html
 import io
 import re
 import zipfile
-import fitz  # PyMuPDF
+import pymupdf  # Substitui o antigo 'import fitz'
 import streamlit as st
 
 st.set_page_config(page_title="Buscador de PDFs", page_icon="🔎", layout="centered")
@@ -60,13 +61,13 @@ def destacar_texto_html(texto, lista_variacoes):
     return texto_destacado
 
 
-def extrair_pdfs_enviados(lista_uploads):
-    """Lê PDFs avulsos e também extrai PDFs de dentro de pastas compactadas (.zip)."""
-    pdfs_prontos = []
+def iterar_pdfs_enviados(lista_uploads):
+    """Gerador (yield): processa um PDF por vez sem acumular todos na memória RAM."""
     for item in lista_uploads:
         nome_lower = item.name.lower()
+        item.seek(0)
         if nome_lower.endswith(".pdf"):
-            pdfs_prontos.append((item.name, item.read()))
+            yield item.name, item.read()
         elif nome_lower.endswith(".zip"):
             try:
                 with zipfile.ZipFile(io.BytesIO(item.read())) as zf:
@@ -74,10 +75,20 @@ def extrair_pdfs_enviados(lista_uploads):
                         if nome_interno.lower().endswith(".pdf") and not nome_interno.startswith("__MACOSX"):
                             nome_limpo = nome_interno.split("/")[-1]
                             if nome_limpo:
-                                pdfs_prontos.append((nome_limpo, zf.read(nome_interno)))
+                                yield nome_limpo, zf.read(nome_interno)
             except Exception as erro:
                 st.error(f"Erro ao abrir o arquivo ZIP '{item.name}': {erro}")
-    return pdfs_prontos
+
+
+# Inicializa o estado da sessão para permitir paginação sem perder a busca
+if "resultados_busca" not in st.session_state:
+    st.session_state.resultados_busca = None
+if "pdf_final_bytes" not in st.session_state:
+    st.session_state.pdf_final_bytes = None
+if "nome_arquivo_saida" not in st.session_state:
+    st.session_state.nome_arquivo_saida = "Resultados.pdf"
+if "pagina_atual" not in st.session_state:
+    st.session_state.pagina_atual = 1
 
 
 arquivos_enviados = st.file_uploader(
@@ -97,6 +108,12 @@ if st.button("🔍 Buscar", type="primary", use_container_width=True):
     elif not entrada_termos.strip():
         st.warning("Digite pelo menos um texto ou número que deseja buscar!")
     else:
+        # Limpa resultados anteriores da memória antes de começar nova busca
+        st.session_state.resultados_busca = None
+        st.session_state.pdf_final_bytes = None
+        st.session_state.pagina_atual = 1
+        gc.collect()
+
         termos_brutos = [
             t.strip() for t in re.split(r"[,;]", entrada_termos) if t.strip()
         ]
@@ -106,81 +123,110 @@ if st.button("🔍 Buscar", type="primary", use_container_width=True):
             todas_variacoes.extend(gerar_variacoes_termo(t))
         todas_variacoes = list(dict.fromkeys(todas_variacoes))
 
-        doc_saida = fitz.open()
-        paginas_encontradas = 0
+        doc_saida = pymupdf.open()
         resultados_texto = []
 
         with st.spinner("Analisando arquivos e aplicando marca-texto..."):
-            lista_pdfs = extrair_pdfs_enviados(arquivos_enviados)
-
-            for nome_arquivo, bytes_arquivo in lista_pdfs:
+            for nome_arquivo, bytes_arquivo in iterar_pdfs_enviados(arquivos_enviados):
                 try:
-                    doc_origem = fitz.open(stream=bytes_arquivo, filetype="pdf")
+                    with pymupdf.open(stream=bytes_arquivo, filetype="pdf") as doc_origem:
+                        for num_pagina in range(len(doc_origem)):
+                            pagina = doc_origem[num_pagina]
+                            texto_pagina = pagina.get_text("text") or ""
 
-                    for num_pagina in range(len(doc_origem)):
-                        pagina = doc_origem[num_pagina]
-                        texto_pagina = pagina.get_text("text") or ""
+                            # Filtro rápido em Python antes de chamar o motor gráfico search_for
+                            if not any(v.lower() in texto_pagina.lower() for v in todas_variacoes):
+                                continue
 
-                        areas_destaque = []
-                        for variacao in todas_variacoes:
-                            ocorrencias = pagina.search_for(variacao)
-                            if ocorrencias:
-                                areas_destaque.extend(ocorrencias)
+                            areas_destaque = []
+                            for variacao in todas_variacoes:
+                                ocorrencias = pagina.search_for(variacao)
+                                if ocorrencias:
+                                    areas_destaque.extend(ocorrencias)
 
-                        if areas_destaque:
-                            paginas_encontradas += 1
+                            if areas_destaque:
+                                for rect in areas_destaque:
+                                    annot = pagina.add_highlight_annot(rect)
+                                    annot.set_colors(stroke=(1, 1, 0))
+                                    annot.update()
 
-                            for rect in areas_destaque:
-                                annot = pagina.add_highlight_annot(rect)
-                                annot.set_colors(stroke=(1, 1, 0))
-                                annot.update()
+                                doc_saida.insert_pdf(
+                                    doc_origem, from_page=num_pagina, to_page=num_pagina
+                                )
 
-                            doc_saida.insert_pdf(
-                                doc_origem, from_page=num_pagina, to_page=num_pagina
-                            )
+                                texto_limpo = limpar_marca_dagua(texto_pagina)
+                                texto_html = destacar_texto_html(texto_limpo, todas_variacoes)
 
-                            texto_limpo = limpar_marca_dagua(texto_pagina)
-                            texto_html = destacar_texto_html(texto_limpo, todas_variacoes)
-
-                            resultados_texto.append(
-                                {
-                                    "arquivo": nome_arquivo,
-                                    "pagina": num_pagina + 1,
-                                    "html": texto_html,
-                                }
-                            )
-
-                    doc_origem.close()
+                                resultados_texto.append(
+                                    {
+                                        "arquivo": nome_arquivo,
+                                        "pagina": num_pagina + 1,
+                                        "html": texto_html,
+                                    }
+                                )
                 except Exception as erro:
                     st.error(f"Erro ao ler '{nome_arquivo}': {erro}")
+                finally:
+                    # Libera os bytes do PDF atual da memória imediatamente
+                    del bytes_arquivo
+                    gc.collect()
 
-        if paginas_encontradas == 0:
+        if not resultados_texto:
+            doc_saida.close()
             st.error("❌ Nenhuma ocorrência encontrada nos arquivos selecionados.")
         else:
-            st.success(f"🎉 CONCLUÍDO! {paginas_encontradas} página(s) encontrada(s).")
-
-            buffer_pdf = io.BytesIO()
-            doc_saida.save(buffer_pdf)
+            # Salva o PDF com compressão (deflate/garbage) para ocupar bem menos RAM
+            pdf_bytes = doc_saida.tobytes(garbage=4, deflate=True)
             doc_saida.close()
-            buffer_pdf.seek(0)
+            gc.collect()
 
             nome_base = "_".join(termos_brutos[:3])
             termo_limpo = re.sub(r'[\\/*?:"<>|]', "_", nome_base)
-            st.download_button(
-                label="📥 Baixar PDF com Marca-Texto",
-                data=buffer_pdf,
-                file_name=f"Resultados_{termo_limpo}.pdf",
-                mime="application/pdf",
-                type="primary",
-                use_container_width=True,
+
+            st.session_state.resultados_busca = resultados_texto
+            st.session_state.pdf_final_bytes = pdf_bytes
+            st.session_state.nome_arquivo_saida = f"Resultados_{termo_limpo}.pdf"
+
+
+# Exibição dos resultados com paginação (evita travar a tela com 400+ itens)
+if st.session_state.resultados_busca:
+    resultados = st.session_state.resultados_busca
+    total_paginas_achadas = len(resultados)
+
+    st.success(f"🎉 CONCLUÍDO! {total_paginas_achadas} página(s) encontrada(s).")
+
+    st.download_button(
+        label="📥 Baixar PDF com Marca-Texto",
+        data=st.session_state.pdf_final_bytes,
+        file_name=st.session_state.nome_arquivo_saida,
+        mime="application/pdf",
+        type="primary",
+        use_container_width=True,
+    )
+
+    st.divider()
+    st.subheader("3. Detalhes encontrados:")
+
+    itens_por_pagina = 20
+    total_blocos = (total_paginas_achadas - 1) // itens_por_pagina + 1
+
+    if total_blocos > 1:
+        st.session_state.pagina_atual = st.number_input(
+            f"Página de resultados (1 a {total_blocos} — exibindo {itens_por_pagina} por vez):",
+            min_value=1,
+            max_value=total_blocos,
+            value=st.session_state.pagina_atual,
+            step=1,
+        )
+
+    inicio = (st.session_state.pagina_atual - 1) * itens_por_pagina
+    fim = inicio + itens_por_pagina
+
+    for item in resultados[inicio:fim]:
+        with st.expander(f"✅ {item['arquivo']} — Página {item['pagina']}"):
+            st.markdown(
+                f'<div style="white-space: pre-wrap; font-family: monospace; font-size: 0.9em; line-height: 1.5;">{item["html"]}</div>',
+                unsafe_allow_html=True,
             )
 
-            st.divider()
-            st.subheader("3. Detalhes encontrados:")
-            for item in resultados_texto:
-                with st.expander(f"✅ {item['arquivo']} — Página {item['pagina']}"):
-                    st.markdown(
-                        f'<div style="white-space: pre-wrap; font-family: monospace; font-size: 0.9em; line-height: 1.5;">{item["html"]}</div>',
-                        unsafe_allow_html=True,
-                    )
 
